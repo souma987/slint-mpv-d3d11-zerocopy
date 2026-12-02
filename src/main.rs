@@ -188,9 +188,6 @@ const OBS_VIDEO_FORMAT: u64 = 3;
 // - MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME：既定値 (1) のまま。render は表示時刻まで
 //   ブロックするが、D3D11 版の done_frame が待ちの前に ra_d3d11_flush を呼ぶので、
 //   mpv の GPU 処理は待ちに入る前に提出済み。0 にして自前で待っても得るものがない。
-// - mpv_render_context_report_swap：呼ばない。一度も呼ばなければ flip_count == 0 なので、
-//   VO は表示完了を待たない（vo_libmpv.c の flip_page）。ここでの「表示」は Slint の vsync では
-//   ないので、呼ぶと不正確なタイミングを伝えることになる。
 // - MPV_RENDER_PARAM_SKIP_RENDERING：使わない。サイズ 0 にならない（上記）ので不要。
 // - MPV_RENDER_PARAM_DEPTH：省略。テクスチャ形式のビット深度（8bit）が使われる。
 
@@ -210,6 +207,7 @@ struct MpvApi {
         unsafe extern "C" fn(*mut MpvRenderContext, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
     mpv_render_context_update: unsafe extern "C" fn(*mut MpvRenderContext) -> u64,
     mpv_render_context_render: unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int,
+    mpv_render_context_report_swap: unsafe extern "C" fn(*mut MpvRenderContext),
     mpv_render_context_free: unsafe extern "C" fn(*mut MpvRenderContext),
     mpv_terminate_destroy: unsafe extern "C" fn(*mut MpvHandle),
 }
@@ -254,6 +252,9 @@ impl MpvApi {
             let mpv_render_context_render: Symbol<
                 unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int,
             > = lib.get(b"mpv_render_context_render\0")?;
+            let mpv_render_context_report_swap: Symbol<
+                unsafe extern "C" fn(*mut MpvRenderContext),
+            > = lib.get(b"mpv_render_context_report_swap")?;
             let mpv_render_context_free: Symbol<unsafe extern "C" fn(*mut MpvRenderContext)> =
                 lib.get(b"mpv_render_context_free\0")?;
             let mpv_terminate_destroy: Symbol<unsafe extern "C" fn(*mut MpvHandle)> =
@@ -270,6 +271,7 @@ impl MpvApi {
                 mpv_render_context_set_update_callback: *mpv_render_context_set_update_callback,
                 mpv_render_context_update: *mpv_render_context_update,
                 mpv_render_context_render: *mpv_render_context_render,
+                mpv_render_context_report_swap: *mpv_render_context_report_swap,
                 mpv_render_context_free: *mpv_render_context_free,
                 mpv_terminate_destroy: *mpv_terminate_destroy,
                 _lib: lib,
@@ -315,6 +317,7 @@ struct RenderSignal {
 #[derive(Default)]
 struct WakeFlags {
     frame_dirty: bool,
+    pending_swaps: u64,
     last_resize_at: Option<Instant>,
     shutdown: bool,
 }
@@ -338,6 +341,15 @@ impl RenderSignal {
         self.condvar.notify_one();
     }
 
+    /// Slint の AfterRendering から呼ぶ（メインスレッド）。
+    /// render.h の制約（mpv_render_* は同時に1つまで）を守るため、
+    /// mpv_render_context_report_swap() はここでは呼ばず、レンダースレッドに委ねる。
+    fn notify_swap(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.pending_swaps = st.pending_swaps.saturating_add(1);
+        self.condvar.notify_one();
+    }
+
     /// 毎フレーム BeforeRendering から呼ばれる。サイズが変わらなければアトミック操作 1 回で終わる。
     fn notify_resize(&self, width: u32, height: u32) {
         let packed = pack_size(width, height);
@@ -352,16 +364,16 @@ impl RenderSignal {
         self.condvar.notify_one();
     }
 
-    /// 起床理由 (frame_dirty, resize_due) を返す。shutdown 時は None。
+    /// 起床理由 (frame_dirty, report_swap, resize_due) を返す。shutdown 時は None。
     /// immediate が真なら、起床理由がなくても待たずに返る。
-    fn wait(&self, immediate: bool) -> Option<(bool, bool)> {
+    fn wait(&self, immediate: bool) -> Option<(bool, u64, bool)> {
         let mut st = self.state.lock().unwrap();
         loop {
             if st.shutdown {
                 return None;
             }
             let last_resize_at = st.last_resize_at;
-            let idle = !st.frame_dirty && !immediate;
+            let idle = !(st.frame_dirty || st.pending_swaps > 0 || immediate);
             let resize_due = match last_resize_at {
                 Some(at) => {
                     let elapsed = at.elapsed();
@@ -387,7 +399,11 @@ impl RenderSignal {
             if resize_due {
                 st.last_resize_at = None;
             }
-            return Some((std::mem::take(&mut st.frame_dirty), resize_due));
+            return Some((
+                std::mem::take(&mut st.frame_dirty),
+                std::mem::take(&mut st.pending_swaps),
+                resize_due,
+            ));
         }
     }
 }
@@ -562,10 +578,16 @@ impl SlotState {
             .and_then(|(generation, index)| (generation == self.generation).then_some(index));
         let pending = self.pending.as_ref().map(|p| p.index);
         // 3 スロットから最大 2 つを除外するので必ず見つかる
-        let index = (0..3)
-            .find(|&i| Some(i) != displayed && Some(i) != pending)
-            .unwrap();
-        (index, self.read_release[index])
+        let mut cand_slot = usize::MAX;
+        let mut cand_release = u64::MAX;
+
+        for i in 0..3 {
+            if Some(i) != displayed && Some(i) != pending && self.read_release[i] < cand_release {
+                cand_slot = i;
+                cand_release = self.read_release[i];
+            }
+        }
+        (cand_slot, cand_release)
     }
 }
 
@@ -707,9 +729,31 @@ fn run_render_thread(args: RenderThreadArgs) {
     // 将来、省電力のために止める案：winit のイベント（Occluded / サイズ 0）を直接受け取る。
     // ただし Slint wgpu_30 構成での API と、Windows での通知のされ方は未確認。消費電力を測ってから判断すること。
     loop {
-        let Some((frame_dirty, resize_due)) = signal.wait(force_render) else {
+        let Some((frame_dirty, pending_swaps, resize_due)) = signal.wait(force_render) else {
             return;
         };
+
+        // - mpv_render_context_report_swap：Slint の AfterRendering ごとに、レンダースレッドから呼ぶ。
+        //   [v0.42.0 の実装]
+        //   flip_count は vo_libmpv.c の flip_page で、VO を止めるためだけに使われる。時刻は渡さない。
+        //   draw_frame で expected_flip_count = flip_count + 1 になり、flip_page は次の報告まで待つ。
+        //   ただし、一度も呼ばれていない（flip_count == 0）なら待たない。
+        //   [呼ばなかった場合の問題（実測）]
+        //   VO の速さが制限されないので、表示時刻に遅れるフレームが出ない。その結果、
+        //   vo.c の「描く前に捨てる」処理が働かず、240fps の動画を全フレーム描いていた。
+        //   描いたフレームの約半分は表示前に上書きされ（overwrite 約90〜120/s）、
+        //   iGPU の 3D エンジンが飽和して、表示が約60fps まで落ちた。
+        //   [呼ぶ場合]
+        //   VO は Slint の描画回数（vsync で上限が決まる。実測で 119 が頭打ち）で回る。
+        //   遅れたフレームは mpv が描く前に捨てる（mpv.exe と同じ振る舞い）。
+        //   [制約]
+        //   - render.h：mpv_render_* は同時に1つまで → メインスレッドでは通知だけ行う。
+        //   - render.h：呼ぶなら一貫して呼ぶ → AfterRendering では条件を付けずに毎回通知する。
+        //   - Slint が描画しない間（最小化中など）は、flip_page がフレームごとに 200ms の上限で抜ける。
+        //     表示されていない間なので許容する。
+        for _ in 0..pending_swaps {
+            unsafe { (api.mpv_render_context_report_swap)(render_ctx) };
+        }
 
         let mut should_render = std::mem::take(&mut force_render);
 
@@ -1145,6 +1189,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let sz = app.window().size();
                 p.signal.notify_resize(sz.width, sz.height);
+            }
+        }
+        RenderingState::AfterRendering => {
+            // mpv に「1フレーム表示した」ことを伝える背圧。
+            // 一度でも report_swap を呼ぶと、mpv は毎回呼ばれることを前提にする（render.h）。
+            // そのため、ここでは条件を付けずに毎回通知する。
+            if let Some(pipeline) = pipeline_notifier.borrow().as_ref() {
+                pipeline.signal.notify_swap();
             }
         }
         RenderingState::RenderingTeardown => {
