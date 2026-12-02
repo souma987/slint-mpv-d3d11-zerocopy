@@ -1,35 +1,49 @@
 // Slint (wgpu / DX12) + libmpv (D3D11 render API) のゼロコピー動画表示 POC
 //
-// ============================================================================
-// 調査記録の前提
-// ============================================================================
-// - libmpv について調べたのは v0.42.0（リリース版）のヘッダーとソースのみ
-//   （render.h / render_d3d11.h / video/out/vo_libmpv.c / video/out/gpu/libmpv_gpu.c /
-//   video/out/d3d11/libmpv_d3d11.c / video/out/d3d11/ra_d3d11.c / player/client.c /
-//   player/misc.c / player/loadfile.c / misc/dispatch.c）。
-//   master には MPV_RENDER_PARAM_RENDERER (= 23) があり、指定しないと gpu-next が既定になる。
-//   master に上げるときは描画処理そのものが変わるので、本ファイルの判断を見直すこと。
-// - wgpu の texture_from_raw の drop_callback 引数は、まだリリースされていない（master のみ）。
+// FPS diagnostics:
+// - update_cb: libmpv update callback count
+// - mpv_frame: mpv_render_context_update() returned MPV_RENDER_UPDATE_FRAME
+// - render: successful mpv_render_context_render() calls
+// - overwrite: pending frame replaced before UI consumed it
+// - ui_image: Slint Image property updates
+// - before / after: Slint BeforeRendering / AfterRendering notifications
 //
-// ============================================================================
-// 全体構成
-// ============================================================================
-// - mpv はレンダースレッドで、D3D11 の共有テクスチャ（3 枚）のどれかに描画する。
-// - 同じテクスチャを D3D12 で開き、wgpu::Texture → slint::Image として Slint が表示する。
-// - 同期は 2 つの共有フェンスで行い、どちらも GPU 上で待つ（CPU は一切ブロックしない）。
-//     frame_fence : D3D11 → D3D12。mpv の書き込み完了。UI スレッドが D3D12 キューで Wait する
-//     read_fence  : D3D12 → D3D11。Slint の読み取り完了。UI スレッドが D3D12 キューで Signal し、
-//                   レンダースレッドは書き込み前に D3D11 コンテキストで Wait する
-// - 前提（未確認）：Slint は UI スレッド上で、描画から queue.submit までを同期的に終える
-//   （winit バックエンド）。この前提により、present_pending_frame の時点では
-//   それまでの全 Slint フレームが提出済みになり、そこで積む read_fence の Signal が
-//   旧スロットの読み取りを正しく守る。Slint の描画スレッド構成が変わったら見直すこと。
+// 注意: AfterRendering はバックバッファの表示提出前であり、実際のモニター表示 FPS ではない。
+//
+// 使用する動画はFPS検証用動画で、肉眼でFPSが判別できます（フレームを交代させており、残像の安定性でわかる）
+//
+// libmpv vo=libmpv hwdec=auto
+// FHD 144 fps 動画を ウィンドウサイズ720p で再生 -> 144fps表示
+// FHD 144 fps 動画を ウィンドウサイズ QHD で再生 -> 120弱
+// FHD 144 fps 動画を ウィンドウサイズ QHD、notify_resize(FHDハードコード) で再生 -> 144
+// QHD 144 fps 動画を ウィンドウサイズ 720p で再生 -> 140程度
+// QHD 144 fps 動画を ウィンドウサイズ QHD、 notify_resize(FHDハードコード) で再生 -> 120程度
+// 144 でないときは、3D GPU 使用率100%張り付き
+//
+// 上記いずれの動画・ウィンドウサイズ条件でも、mpv.exe vo=gpu hwdec=auto なら144再生。このとき3D GPU は、FHDなら65%程度、QHD なら 85%程度。
+//
+// ログ：
+// [FPS] update_cb= 119.0 | mpv_frame= 119.0 | render= 119.0 | overwrite=   0.0/s | ui_image= 119.0 | before= 119.0 | after= 119.0
+// [AvgMax] A:(281919, 711500) B:(67353, 425800) C:(602498, 3803700) D:(32594, 103800) E:(7427027, 14637200) F:(8427270, 15607400)
+// [FPS] update_cb= 119.9 | mpv_frame= 119.9 | render= 119.9 | overwrite=   0.0/s | ui_image= 119.9 | before= 119.9 | after= 119.9
+// [AvgMax] A:(274437, 881300) B:(63927, 525200) C:(588191, 1263600) D:(32516, 77400) E:(7387840, 19437000) F:(8365315, 20819500)
+//
+// [FPS] update_cb= 117.9 | mpv_frame= 117.9 | render= 117.9 | overwrite=   0.0/s | ui_image= 117.9 | before= 117.9 | after= 117.9
+// [AvgMax] A:(313951, 910600) B:(80450, 648100) C:(721607, 3446800) D:(38266, 139800) E:(7309049, 14287000) F:(8477036, 15358400)
+// [TIMING] mpv_render_context_render = 0.641 ms, index = 0, read_release = 270, completed_before = 270(released), completed_after = 270
+// [TIMING] mpv_render_context_render = 0.556 ms, index = 1, read_release = 271, completed_before = 271(released), completed_after = 271
+//
+// p.signal.notify_resize(1920, 1080); のとき：
+// [FPS] update_cb= 143.9 | mpv_frame= 143.9 | render= 143.9 | overwrite=   0.0/s | ui_image= 143.9 | before= 143.9 | after= 143.9
+// [AvgMax] A:(260244, 378500) B:(17210, 31500) C:(668646, 6967100) D:(31293, 70900) E:(5930084, 7014000) F:(6945731, 8098600)\
+//
+// なお、report swap はlibmpv の規約とは少しタイミングが違うが、libmpvのソースを見て問題ないことを確認済み。逆にこれがないと、240fps動画を再生すると120どころか60まで落ちる。
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -57,6 +71,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, PCWSTR};
 
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
+const FPS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 // リサイズは BeforeRendering だけで検出する（.slint 側に changed width/height は置かない）。
 // - Slint の winit バックエンドは、最小化時のサイズ 0 の Resized を保持値にもレンダラにも渡さない
@@ -120,6 +135,131 @@ slint::slint! {
             }
         }
     }
+}
+
+// --- FPS カウンター ---
+
+#[derive(Default)]
+struct FpsCounters {
+    update_cb: AtomicU64,
+    mpv_frame: AtomicU64,
+    render: AtomicU64,
+    overwrite: AtomicU64,
+    ui_image: AtomicU64,
+    before: AtomicU64,
+    after: AtomicU64,
+    a: Timer,
+    b: Timer,
+    c: Timer,
+    d: Timer,
+    e: Timer,
+    f: Timer,
+}
+
+#[derive(Default)]
+struct Timer {
+    t0: AtomicU64,
+    max: AtomicU64,
+    sum: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Timer {
+    fn set(&self) {
+        self.t0.store(TIMER.get().unwrap().elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn report(&self) {
+        let start = self.t0.load(Ordering::Relaxed);
+        let end = TIMER.get().unwrap().elapsed().as_nanos() as u64;
+        let nanos = end - start;
+        self.max.fetch_max(nanos, Ordering::Relaxed);
+        self.sum.fetch_add(nanos, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn agg(&self) -> (u64, u64) {
+        let max = self.max.swap(0, Ordering::Relaxed);
+        let sum = self.sum.swap(0, Ordering::Relaxed);
+        let count = self.count.swap(0, Ordering::Relaxed);
+        return (sum / count, max)
+    }
+}
+
+#[derive(Default)]
+struct FpsSample {
+    update_cb: u64,
+    mpv_frame: u64,
+    render: u64,
+    overwrite: u64,
+    ui_image: u64,
+    before: u64,
+    after: u64,
+}
+
+impl FpsCounters {
+    fn take(&self) -> FpsSample {
+        FpsSample {
+            update_cb: self.update_cb.swap(0, Ordering::Relaxed),
+            mpv_frame: self.mpv_frame.swap(0, Ordering::Relaxed),
+            render: self.render.swap(0, Ordering::Relaxed),
+            overwrite: self.overwrite.swap(0, Ordering::Relaxed),
+            ui_image: self.ui_image.swap(0, Ordering::Relaxed),
+            before: self.before.swap(0, Ordering::Relaxed),
+            after: self.after.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
+/// 1秒間隔で各段階の実測レートを標準出力へ表示する。
+/// 実際の経過秒数で割るため、スレッドの起床が1秒からずれても概ね補正される。
+fn spawn_fps_reporter(
+    stats: Arc<FpsCounters>,
+) -> (Arc<AtomicBool>, JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+
+    let handle = std::thread::spawn(move || {
+        let mut last = Instant::now();
+
+        loop {
+            std::thread::sleep(FPS_REPORT_INTERVAL);
+            if stop_thread.load(Ordering::Acquire) {
+                break;
+            }
+
+            let now = Instant::now();
+            let elapsed = now.duration_since(last).as_secs_f64();
+            last = now;
+            if elapsed <= 0.0 {
+                continue;
+            }
+
+            let sample = stats.take();
+            let rate = |count: u64| count as f64 / elapsed;
+
+            println!(
+                "[FPS] update_cb={:6.1} | mpv_frame={:6.1} | render={:6.1} | overwrite={:6.1}/s | ui_image={:6.1} | before={:6.1} | after={:6.1}",
+                rate(sample.update_cb),
+                rate(sample.mpv_frame),
+                rate(sample.render),
+                rate(sample.overwrite),
+                rate(sample.ui_image),
+                rate(sample.before),
+                rate(sample.after),
+            );
+            println!("[AvgMax] A:{:?} B:{:?} C:{:?} D:{:?} E:{:?} F:{:?}",
+                stats.a.agg(),
+                stats.b.agg(),
+                stats.c.agg(),
+                stats.d.agg(),
+                stats.e.agg(),
+                stats.f.agg(),
+            )
+        }
+    });
+
+    (stop, handle)
 }
 
 // --- libmpv FFI 定義（v0.42.0 の render.h / render_d3d11.h に一致） ---
@@ -282,6 +422,8 @@ impl MpvApi {
 
 // --- スレッド間共有ユーティリティ ---
 
+static TIMER: OnceLock<Instant> = OnceLock::new();
+
 /// 生ポインタをスレッドへ渡すためのラッパー。共有参照で使う箇所はないので Sync は実装しない。
 struct SendPtr<T>(*mut T);
 unsafe impl<T> Send for SendPtr<T> {}
@@ -312,6 +454,7 @@ struct RenderSignal {
     state: Mutex<WakeFlags>,
     condvar: Condvar,
     target_size: AtomicU64,
+    stats: Arc<FpsCounters>,
 }
 
 #[derive(Default)]
@@ -323,11 +466,12 @@ struct WakeFlags {
 }
 
 impl RenderSignal {
-    fn new(width: u32, height: u32) -> Self {
+    fn new(width: u32, height: u32, stats: Arc<FpsCounters>) -> Self {
         Self {
             state: Mutex::new(WakeFlags::default()),
             condvar: Condvar::new(),
             target_size: AtomicU64::new(pack_size(width, height)),
+            stats,
         }
     }
 
@@ -337,6 +481,7 @@ impl RenderSignal {
 
     /// mpv の更新コールバックから呼ばれる。mpv の API は呼ばない（render.h の制約）。
     fn notify_frame(&self) {
+        self.stats.update_cb.fetch_add(1, Ordering::Relaxed);
         self.state.lock().unwrap().frame_dirty = true;
         self.condvar.notify_one();
     }
@@ -411,6 +556,8 @@ impl RenderSignal {
 unsafe extern "C" fn on_mpv_render_update(ctx: *mut c_void) {
     let signal = unsafe { &*(ctx as *const RenderSignal) };
     signal.notify_frame();
+    signal.stats.b.report();
+    signal.stats.c.set();
 }
 
 // --- ゼロコピー共有テクスチャ・共有フェンス生成 ---
@@ -606,6 +753,7 @@ struct UiState {
     read_fence: ID3D12Fence,
     read_value: u64,
     images: Option<(u64, [Image; 3])>,
+    stats: Arc<FpsCounters>,
 }
 
 thread_local! {
@@ -621,6 +769,8 @@ fn present_pending_frame() {
         let Some(app) = ui.app.upgrade() else {
             return;
         };
+
+        ui.stats.d.report();
 
         let release_value = ui.read_value + 1;
         let (generation, frame, new_textures) = {
@@ -663,6 +813,8 @@ fn present_pending_frame() {
         }
         let (_, images) = ui.images.as_ref().unwrap();
         app.set_video_frame(images[frame.index].clone());
+        ui.stats.e.set();
+        ui.stats.ui_image.fetch_add(1, Ordering::Relaxed);
     });
 }
 
@@ -695,10 +847,17 @@ struct RenderThreadArgs {
     size: (u32, u32),
 }
 
-/// ADVANCED_CONTROL なしでは update は next_frame の有無を見るだけ（vo_libmpv.c）。
-/// 呼ぶのは更新コールバックが来たときだけでよい。
-fn has_new_frame(api: &MpvApi, render_ctx: *mut MpvRenderContext) -> bool {
-    (unsafe { (api.mpv_render_context_update)(render_ctx) } & MPV_RENDER_UPDATE_FRAME) != 0
+fn has_new_frame(
+    api: &MpvApi,
+    render_ctx: *mut MpvRenderContext,
+    stats: &FpsCounters,
+) -> bool {
+    let flags = unsafe { (api.mpv_render_context_update)(render_ctx) };
+    let has_frame = flags & MPV_RENDER_UPDATE_FRAME != 0;
+    if has_frame {
+        stats.mpv_frame.fetch_add(1, Ordering::Relaxed);
+    }
+    has_frame
 }
 
 fn run_render_thread(args: RenderThreadArgs) {
@@ -733,6 +892,7 @@ fn run_render_thread(args: RenderThreadArgs) {
             return;
         };
 
+        signal.stats.a.report();
         // - mpv_render_context_report_swap：Slint の AfterRendering ごとに、レンダースレッドから呼ぶ。
         //   [v0.42.0 の実装]
         //   flip_count は vo_libmpv.c の flip_page で、VO を止めるためだけに使われる。時刻は渡さない。
@@ -754,6 +914,7 @@ fn run_render_thread(args: RenderThreadArgs) {
         for _ in 0..pending_swaps {
             unsafe { (api.mpv_render_context_report_swap)(render_ctx) };
         }
+        signal.stats.b.set();
 
         let mut should_render = std::mem::take(&mut force_render);
 
@@ -775,7 +936,7 @@ fn run_render_thread(args: RenderThreadArgs) {
             should_render = true;
         }
 
-        if frame_dirty && has_new_frame(&api, render_ctx) {
+        if frame_dirty && has_new_frame(&api, render_ctx, &signal.stats) {
             should_render = true;
         }
         if !should_render {
@@ -798,6 +959,9 @@ fn run_render_thread(args: RenderThreadArgs) {
             },
         ];
 
+        let completed_before = unsafe { read_fence.GetCompletedValue() };
+        let pending = if completed_before < read_release { "WAIT_PENDING" } else { "released" };
+
         frame_value += 1;
         unsafe {
             // Wait / Signal が失敗するのはデバイスロスト時のみ。以降の描画は無意味なのでスレッドを終了する。
@@ -806,30 +970,50 @@ fn run_render_thread(args: RenderThreadArgs) {
             if d3d11_context.Wait(&read_fence, read_release).is_err() {
                 return;
             }
-            // v0.42.0 で render が返すエラーは次のどちらかで、どれも待てば直る種類のものではない
-            // （libmpv.c → libmpv_gpu.c → libmpv_d3d11.c の wrap_fbo → ra_d3d11_wrap_tex で確認）：
-            //   - FBO の不正、テクスチャ条件の不一致：毎回必ず起きる（呼び出し側のミス）
-            //   - ビュー作成の失敗：メモリ不足かデバイスロスト（回復できない）
-            // 失敗を無視すると、内容が不定のテクスチャを正常なフレームとして UI に渡してしまうので止める。
-            let rc = (api.mpv_render_context_render)(render_ctx, params.as_mut_ptr());
+            let started = Instant::now();
+
+            let rc = (api.mpv_render_context_render)(
+                render_ctx,
+                params.as_mut_ptr(),
+            );
+
+            let elapsed = started.elapsed();
+
+            let completed_after = read_fence.GetCompletedValue();
+
             assert!(rc >= 0, "mpv_render_context_render failed: {rc}");
-            // mpv の描画は done_frame で Flush 済み。この Signal はその後に積まれるので、
-            // 自分で Flush しないと次に mpv が Flush するまで（約 1 フレーム）GPU に届かず、D3D12 側の Wait が止まる。
+
+            println!(
+                "[TIMING] mpv_render_context_render = {:.3} ms, index = {index}, read_release = {read_release}, completed_before = {completed_before}({pending}), completed_after = {completed_after}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+            assert!(rc >= 0, "mpv_render_context_render failed: {rc}");
+            signal.stats.render.fetch_add(1, Ordering::Relaxed);
+
             if d3d11_context.Signal(&frame_fence, frame_value).is_err() {
                 return;
             }
+
+            signal.stats.c.report();
+
             d3d11_context.Flush();
         }
 
-        // pending が空だった場合のみ UI を起こす（空でなければ起床要求は既にキュー済み）。
-        // リサイズで pending を捨てた直後は起床要求が重複することがあるが、後の方は None を見て終わる。
-        let wake = slots
-            .lock()
-            .unwrap()
-            .pending
-            .replace(PendingFrame { index, frame_value })
-            .is_none();
-        if wake {
+        // pending が存在した場合は古いフレームを置き換える。UI 起床要求は既にキュー済み。
+        let overwritten = {
+            let mut st = slots.lock().unwrap();
+            st.pending
+                .replace(PendingFrame {
+                    index,
+                    frame_value,
+                })
+                .is_some()
+        };
+
+        if overwritten {
+            signal.stats.overwrite.fetch_add(1, Ordering::Relaxed);
+        } else {
+            signal.stats.d.set();
             let _ = slint::invoke_from_event_loop(present_pending_frame);
         }
     }
@@ -909,6 +1093,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("Usage: cargo run -- <path_to_video>");
     let video_path_cstr = CString::new(video_path)?;
 
+    // FPSレポーターは RenderingSetup より前に起動し、Teardown / Setup をまたいで集計する。
+    let fps_stats = Arc::new(FpsCounters::default());
+    let (fps_stop, fps_reporter) = spawn_fps_reporter(fps_stats.clone());
+
+    TIMER.set(Instant::now()).ok().unwrap();
+
     let mut wgpu_settings = WGPUSettings::default();
     wgpu_settings.backends = wgpu::Backends::DX12;
 
@@ -926,6 +1116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         (api.mpv_set_option_string)(mpv, c"vo".as_ptr(), c"libmpv".as_ptr());
         (api.mpv_set_option_string)(mpv, c"hwdec".as_ptr(), c"auto".as_ptr());
+        // (api.mpv_set_option_string)(mpv, c"video-sync".as_ptr(), c"display-resample".as_ptr());
+        // (api.mpv_set_option_string)(mpv, c"terminal".as_ptr(), c"yes".as_ptr());
+        // (api.mpv_set_option_string)(mpv, c"msg-level".as_ptr(), c"vo=v".as_ptr());
         assert_eq!((api.mpv_initialize)(mpv), 0, "mpv_initialize failed");
 
         (api.mpv_observe_property)(
@@ -946,6 +1139,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c"video-format".as_ptr(),
             MPV_FORMAT_STRING,
         );
+        (api.mpv_observe_property)(
+            mpv,
+            5,
+            c"estimated-vf-fps".as_ptr(),
+            MPV_FORMAT_STRING,
+        );
     }
 
     let mpv_send = SendPtr(mpv);
@@ -958,6 +1157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut hwdec_current = "none".to_string();
             let mut hw_pixfmt = "none".to_string();
             let mut video_format = "none".to_string();
+            let mut fps = "none".to_string();
 
             loop {
                 let ev = unsafe { (api.mpv_wait_event)(mpv_ptr, -1.0) };
@@ -974,11 +1174,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             OBS_HWDEC_CURRENT => hwdec_current = val,
                             OBS_HW_PIXELFORMAT => hw_pixfmt = val,
                             OBS_VIDEO_FORMAT => video_format = val,
+                            5 => fps= val,
                             _ => {}
                         }
 
                         let status = format!(
-                            "hwdec: {hwdec_current} | hw-pixfmt: {hw_pixfmt} | codec: {video_format}"
+                            "hwdec: {hwdec_current} | hw-pixfmt: {hw_pixfmt} | codec: {video_format} | estimated-vf-fps: {fps}"
                         );
                         println!("[mpv] {status}");
 
@@ -1119,8 +1320,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             assert_eq!(rc, 0, "mpv_render_context_create (d3d11) failed: {rc}");
 
-            let signal = Arc::new(RenderSignal::new(init_size.0, init_size.1));
-            // 登録した瞬間にコールバックが 1 回呼ばれる（render.h）。frame_dirty が立つだけで害はない。
+            let signal = Arc::new(RenderSignal::new(
+                init_size.0,
+                init_size.1,
+                fps_stats.clone(),
+            ));
             unsafe {
                 (api.mpv_render_context_set_update_callback)(
                     render_ctx,
@@ -1145,6 +1349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 read_fence: read_fence12,
                 read_value: 0,
                 images: None,
+                stats: fps_stats.clone(),
             }));
 
             let render_args = RenderThreadArgs {
@@ -1185,10 +1390,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         RenderingState::BeforeRendering => {
-            if let (Some(app), Some(p)) = (app_weak.upgrade(), pipeline_notifier.borrow().as_ref())
+            if let (Some(app), Some(p)) =
+                (app_weak.upgrade(), pipeline_notifier.borrow().as_ref())
             {
+                fps_stats.before.fetch_add(1, Ordering::Relaxed);
+                fps_stats.e.report();
+                fps_stats.f.report();
+                fps_stats.a.set();
+                fps_stats.f.set();
                 let sz = app.window().size();
+                // p.signal.notify_swap();
                 p.signal.notify_resize(sz.width, sz.height);
+                // p.signal.notify_resize(1920, 1080);
             }
         }
         RenderingState::AfterRendering => {
@@ -1196,6 +1409,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 一度でも report_swap を呼ぶと、mpv は毎回呼ばれることを前提にする（render.h）。
             // そのため、ここでは条件を付けずに毎回通知する。
             if let Some(pipeline) = pipeline_notifier.borrow().as_ref() {
+                fps_stats.after.fetch_add(1, Ordering::Relaxed);
                 pipeline.signal.notify_swap();
             }
         }
@@ -1238,7 +1452,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let result = app.run();
 
-    // render context → mpv のコアの順で破棄する（render.h の要件）
+    // FPSレポーターを停止してから、render context → mpv の順で破棄する。
+    fps_stop.store(true, Ordering::Release);
+    let _ = fps_reporter.join();
+
     pipeline.borrow_mut().take();
     UI_STATE.set(None);
     drop(mpv_core);
